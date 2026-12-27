@@ -6,7 +6,7 @@ plugins {
     id "maven-publish"
     id "signing"
     id 'me.tylerbwong.gradle.metalava'
-    id "com.google.protobuf" version "0.9.4"
+    id "com.google.protobuf" version "0.9.6"
 }
 
 apply plugin: "com.vanniktech.maven.publish.base"
@@ -45,13 +45,13 @@ configurations {
 }
 
 dependencies {
-    api 'com.squareup.okhttp3:okhttp:4.12.0'
-    implementation 'com.google.protobuf:protobuf-javalite:3.25.5'
+    api 'com.squareup.okhttp3:okhttp:4.12.1'
+    implementation 'com.google.protobuf:protobuf-javalite:3.25.9'
 
     testImplementation 'junit:junit:4.13.2'
     // In-process WebSocket server for channel compaction tests (the feature is
     // Centrifugo PRO only, so it can't be exercised against the OSS server).
-    testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
+    testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.1'
 }
 
 task integrationTest(type: Test) {
@@ -76,7 +76,7 @@ task integrationTest(type: Test) {
 protobuf {
     protoc {
         // Matches the runtime version of protobuf-javalite above.
-        artifact = "com.google.protobuf:protoc:3.25.5"
+        artifact = "com.google.protobuf:protoc:3.25.9"
     }
 
     generateProtoTasks {
