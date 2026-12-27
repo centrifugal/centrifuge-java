@@ -15,7 +15,7 @@ public class OptionsTest {
         assertNull(opts.getData());
         assertNull(opts.getHeaders());
         assertEquals(5000, opts.getTimeout());
-        assertEquals(500, opts.getMinReconnectDelay());
+        assertEquals(100, opts.getMinReconnectDelay());
         assertEquals(20000, opts.getMaxReconnectDelay());
         assertEquals(10000, opts.getMaxServerPingDelay());
         assertNull(opts.getOkHttpClient());
