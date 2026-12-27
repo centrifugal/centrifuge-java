@@ -55,7 +55,7 @@ public class ReconnectIntegrationTest extends IntegrationTestBase {
 
     // ----- helpers --------------------------------------------------------
 
-    /** Tight backoff so tests don't sit waiting 500ms+ for each reconnect. */
+    /** Tight backoff so tests don't sit waiting 100ms+ for each reconnect. */
     private Options fastReconnectOpts(String user) {
         Options opts = new Options();
         opts.setMinReconnectDelay(50);

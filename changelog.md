@@ -1,3 +1,8 @@
+Unreleased
+=====
+
+* The default minimum reconnect delay is now 100 ms (was 500 ms), so the first reconnect attempt happens after 0.1-0.2 s.
+
 0.8.1
 =====
 

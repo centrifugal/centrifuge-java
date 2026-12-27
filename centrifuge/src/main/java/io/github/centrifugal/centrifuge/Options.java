@@ -116,13 +116,13 @@ public class Options {
     }
 
     /**
-     * Set minimal time before reconnect attempt in milliseconds. By default, 500 is used.
+     * Set minimal time before reconnect attempt in milliseconds. By default, 100 is used.
      */
     public void setMinReconnectDelay(int minReconnectDelay) {
         this.minReconnectDelay = minReconnectDelay;
     }
 
-    private int minReconnectDelay = 500;
+    private int minReconnectDelay = 100;
 
     public int getMaxReconnectDelay() {
         return maxReconnectDelay;
