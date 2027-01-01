@@ -107,6 +107,20 @@ public class BadDataTest {
     }
 
     @Test
+    public void testReconnectsOnATextFrame() throws Exception {
+        CountDownLatch first = new CountDownLatch(1);
+        CountDownLatch second = new CountDownLatch(2);
+        connect(1, 10, () -> {
+            first.countDown();
+            second.countDown();
+        });
+        assertTrue(first.await(5, TimeUnit.SECONDS));
+        server.sendText("<html>Please log in</html>");
+        assertTrue("connected again", second.await(5, TimeUnit.SECONDS));
+        assertEquals(Arrays.asList("connecting:0", "connected", "error", "connecting:1", "connected"), events);
+    }
+
+    @Test
     public void testReconnectsWhenItComesInsteadOfTheConnectReply() throws Exception {
         AtomicBoolean sent = new AtomicBoolean();
         server.deferCommand = cmd -> {

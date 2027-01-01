@@ -788,6 +788,19 @@ public class Client {
             }
 
             @Override
+            public void onMessage(WebSocket webSocket, String text) {
+                // The Protobuf protocol has binary frames only.
+                try {
+                    Client.this.executor.submit(() -> {
+                        if (Client.this.ws == webSocket) {
+                            Client.this.handleBadData(new IOException("unexpected text frame"));
+                        }
+                    });
+                } catch (RejectedExecutionException ignored) {
+                }
+            }
+
+            @Override
             public void onClosing(WebSocket webSocket, int code, String reason) {
                 super.onClosing(webSocket, code, reason);
                 webSocket.close(NORMAL_CLOSURE_STATUS, null);
