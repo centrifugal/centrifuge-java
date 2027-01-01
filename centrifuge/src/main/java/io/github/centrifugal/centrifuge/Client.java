@@ -1,9 +1,7 @@
 package io.github.centrifugal.centrifuge;
 
-import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.Iterator;
@@ -21,6 +19,8 @@ import javax.net.ssl.X509TrustManager;
 
 import io.github.centrifugal.centrifuge.internal.backoff.Backoff;
 import io.github.centrifugal.centrifuge.internal.protocol.Protocol;
+
+import com.google.protobuf.CodedInputStream;
 
 import okhttp3.Credentials;
 import okhttp3.Headers;
@@ -748,14 +748,15 @@ public class Client {
                         if (Client.this.getState() != ClientState.CONNECTING && Client.this.getState() != ClientState.CONNECTED) {
                             return;
                         }
-                        InputStream stream = new ByteArrayInputStream(bytes.toByteArray());
+                        // Not parseDelimitedFrom: it takes some cut off messages as whole.
+                        CodedInputStream stream = CodedInputStream.newInstance(bytes.toByteArray());
                         while (true) {
                             Protocol.Reply reply;
                             try {
-                                if (stream.available() <= 0) {
+                                if (stream.isAtEnd()) {
                                     break;
                                 }
-                                reply = Protocol.Reply.parseDelimitedFrom(stream);
+                                reply = Protocol.Reply.parseFrom(stream.readByteArray());
                             } catch (IOException e) {
                                 Client.this.handleBadData(e);
                                 break;

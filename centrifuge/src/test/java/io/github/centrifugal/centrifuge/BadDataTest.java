@@ -106,6 +106,30 @@ public class BadDataTest {
         assertEquals(Arrays.asList("connecting:0", "connected", "message:before", "error", "connecting:1", "connected"), events);
     }
 
+    /** Each ends where a field could, so that a message cut off there looks whole. */
+    @Test
+    public void testReconnectsOnACutOffMessage() throws Exception {
+        byte[][] frames = {
+                {0x14},
+                {0x0a, 0x08, 0x01},
+                {(byte) 0xff, (byte) 0xff, (byte) 0xff, (byte) 0xff, 0x0f},
+        };
+        for (byte[] frame : frames) {
+            events.clear();
+            CountDownLatch first = new CountDownLatch(1);
+            CountDownLatch second = new CountDownLatch(2);
+            connect(1, 10, () -> {
+                first.countDown();
+                second.countDown();
+            });
+            assertTrue(first.await(5, TimeUnit.SECONDS));
+            server.sendRaw(frame);
+            assertTrue(Arrays.toString(frame), second.await(5, TimeUnit.SECONDS));
+            assertEquals(Arrays.asList("connecting:0", "connected", "error", "connecting:1", "connected"), events);
+            client.close(1000);
+        }
+    }
+
     @Test
     public void testReconnectsOnATextFrame() throws Exception {
         CountDownLatch first = new CountDownLatch(1);
