@@ -141,6 +141,9 @@ public class Client {
     private ScheduledFuture<?> refreshTask;
     private ScheduledFuture<?> reconnectTask;
     private int reconnectAttempts = 0;
+    /** Connections in a row that ended with data that can't be decoded. */
+    private int badDataAttempts = 0;
+    private long connectedAtNanos;
     private boolean refreshRequired = false;
 
     Options getOpts() {
@@ -326,6 +329,7 @@ public class Client {
                 return;
             }
             Client.this.reconnectAttempts = 0;
+            Client.this.badDataAttempts = 0;
             Client.this.setState(ClientState.CONNECTING);
             ConnectingEvent event = new ConnectingEvent(CONNECTING_CONNECT_CALLED, "connect called");
             try {
@@ -410,7 +414,40 @@ public class Client {
         return false;
     }
 
+    /**
+     * Data that can't be decoded is almost always a proxy or a login page of a network in
+     * the way, which goes away: report it and reconnect. Skipping it could lose a message
+     * without anyone knowing.
+     */
+    private void handleBadData(Throwable e) {
+        try {
+            this.listener.onError(this, new ErrorEvent(new UnclassifiedError(e)));
+        } finally {
+            this.processDisconnect(CONNECTING_TRANSPORT_CLOSED, "bad data", true, true);
+        }
+    }
+
+    /**
+     * A faulty server can send bad data after every connect, which alone starts the
+     * reconnect delay from the minimum: make it grow while connections keep ending this
+     * way. Called when an established connection ends.
+     */
+    private void countBadData(boolean badData) {
+        long lastedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - this.connectedAtNanos);
+        if (!badData || lastedMillis > this.opts.getMaxReconnectDelay()) {
+            this.badDataAttempts = 0;
+        }
+        if (badData) {
+            this.reconnectAttempts = Math.max(this.reconnectAttempts, this.badDataAttempts);
+            this.badDataAttempts++;
+        }
+    }
+
     void processDisconnect(int code, String reason, Boolean shouldReconnect) {
+        this.processDisconnect(code, reason, shouldReconnect, false);
+    }
+
+    private void processDisconnect(int code, String reason, boolean shouldReconnect, boolean badData) {
         if (this.getState() == ClientState.DISCONNECTED || this.getState() == ClientState.CLOSED) {
             if (!shouldReconnect) {
                 // Calls made while disconnected wait for a connection: disconnect() and
@@ -449,6 +486,9 @@ public class Client {
         }
 
         ClientState previousState = this.getState();
+        if (previousState == ClientState.CONNECTED) {
+            this.countBadData(badData);
+        }
 
         if (this.pingTask != null) {
             this.pingTask.cancel(true);
@@ -717,10 +757,7 @@ public class Client {
                                 }
                                 reply = Protocol.Reply.parseDelimitedFrom(stream);
                             } catch (IOException e) {
-                                // Should never happen. Corrupted server protocol data?
-                                e.printStackTrace();
-                                Client.this.listener.onError(Client.this, new ErrorEvent(new UnclassifiedError(e)));
-                                Client.this.processDisconnect(DISCONNECTED_BAD_PROTOCOL, "bad protocol (proto)", false);
+                                Client.this.handleBadData(e);
                                 break;
                             }
                             try {
@@ -1306,6 +1343,7 @@ public class Client {
         }
 
         this.reconnectAttempts = 0;
+        this.connectedAtNanos = System.nanoTime();
 
         for (Map.Entry<Integer, Protocol.Command> entry : this.connectCommands.entrySet()) {
             Protocol.Command cmd = entry.getValue();

@@ -307,6 +307,14 @@ public final class FakeCentrifugoServer {
         s.send(ByteString.of(out.toByteArray()));
     }
 
+    /** Send bytes that may not be the protocol in one WebSocket frame. */
+    public void sendRaw(byte[] data) {
+        WebSocket s = currentSocket.get();
+        if (s != null) {
+            s.send(ByteString.of(data));
+        }
+    }
+
     public void sendPush(Protocol.Push push) {
         sendReply(Protocol.Reply.newBuilder().setPush(push).build());
     }
