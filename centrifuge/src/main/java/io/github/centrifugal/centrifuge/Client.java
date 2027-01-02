@@ -643,7 +643,7 @@ public class Client {
      */
     private void _connect() {
         final int attempt = ++this.connectAttempt;
-        if (!this.refreshRequired && (!this.token.equals("") || this.opts.getTokenGetter() == null)) {
+        if (!this.refreshRequired && (!"".equals(this.token) || this.opts.getTokenGetter() == null)) {
             this.openTransport();
             return;
         }
@@ -667,7 +667,13 @@ public class Client {
                     Client.this.failUnauthorized();
                     return;
                 }
-                Client.this.listener.onError(Client.this, new ErrorEvent(new TokenError(err)));
+                try {
+                    Client.this.listener.onError(Client.this, new ErrorEvent(new TokenError(err)));
+                } catch (Throwable e) {
+                    // No connection is open whose end would go on with the attempt.
+                    Client.this.handleDispatchError(e);
+                    return;
+                }
                 Client.this.processDisconnect(CONNECTING_TRANSPORT_CLOSED, "transport closed", true);
                 return;
             }

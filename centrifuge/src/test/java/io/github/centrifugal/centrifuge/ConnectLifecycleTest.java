@@ -149,6 +149,39 @@ public class ConnectLifecycleTest {
         assertEquals(1, server.openSockets());
     }
 
+    /** A handler that throws on the getter's error stops the client, it isn't left connecting. */
+    @Test
+    public void testThrowingHandlerOfTokenErrorStopsTheClient() throws Exception {
+        Options opts = new Options();
+        opts.setTokenGetter(new ConnectionTokenGetter() {
+            @Override
+            public void getConnectionToken(ConnectionTokenEvent event, TokenCallback cb) {
+                cb.Done(new IOException("backend is down"), null);
+            }
+        });
+        client = new Client(server.url(), opts, new Recorder() {
+            @Override
+            public void onError(Client c, ErrorEvent e) {
+                super.onError(c, e);
+                if (e.getError() instanceof TokenError) {
+                    throw new IllegalStateException("handler failed");
+                }
+            }
+        });
+        client.connect();
+        awaitEvent("disconnected:2", 1);
+        assertEquals(ClientState.DISCONNECTED, client.getState());
+    }
+
+    /** A null token is a mistake of the app: the client stops, it isn't left connecting. */
+    @Test
+    public void testNullTokenStopsTheClient() throws Exception {
+        client = new Client(server.url(), new Options(), new Recorder());
+        client.setToken(null);
+        client.connect();
+        awaitEvent("disconnected:2", 1);
+    }
+
     /** connect() from the event that close() causes must not open a connection nobody closes. */
     @Test
     public void testConnectInDisconnectedHandlerOfCloseDoesNothing() throws Exception {
