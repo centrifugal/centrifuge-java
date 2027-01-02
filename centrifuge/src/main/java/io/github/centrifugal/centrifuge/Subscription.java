@@ -179,6 +179,7 @@ public class Subscription {
                                         TimeUnit.MILLISECONDS
                                 );
                             } else {
+                                Subscription.this.dropRefusedToken();
                                 Subscription.this._unsubscribe(true, e.getCode(), e.getMessage());
                             }
                             return;
@@ -308,6 +309,16 @@ public class Subscription {
         }
     }
 
+    /**
+     * The server refused the subscription for good, maybe because of the token: a later
+     * subscribe() gets a new one. Without a token getter there is none to get.
+     */
+    private void dropRefusedToken() {
+        if (this.opts.getTokenGetter() != null) {
+            this.token = "";
+        }
+    }
+
     void subscribeError(ReplyError err) {
         if (err.getCode() == Client.ERROR_CODE_UNRECOVERABLE_POSITION && this.opts.getStateGetter() != null) {
             // Unrecoverable position with state getter: reset position so the next
@@ -336,6 +347,7 @@ public class Subscription {
         } else if (err.isTemporary()) {
             this.scheduleResubscribe();
         } else {
+            this.dropRefusedToken();
             this._unsubscribe(false, err.getCode(), err.getMessage());
         }
     }

@@ -167,4 +167,66 @@ public class StaticTokenTest {
         assertEquals(1, subscribes);
         assertNull(subEvents.poll(100, TimeUnit.MILLISECONDS));
     }
+
+    /**
+     * A token the server refused for good isn't used by the next subscribe(), whether the subscribe
+     * or a refresh was refused. Without a token getter it's kept.
+     */
+    @Test
+    public void testRefusedSubscriptionToken() throws Exception {
+        for (boolean getter : new boolean[]{true, false}) {
+            List<String> tokens = java.util.Collections.synchronizedList(new ArrayList<>());
+            server.onCommand = cmd -> {
+                if (!cmd.hasSubscribe() && !cmd.hasSubRefresh()) {
+                    return null;
+                }
+                tokens.add(cmd.hasSubscribe() ? cmd.getSubscribe().getToken() : cmd.getSubRefresh().getToken());
+                Protocol.Reply.Builder reply = Protocol.Reply.newBuilder().setId(cmd.getId());
+                // The first subscribe and the refresh of the second one are refused.
+                if (tokens.size() % 2 == 1) {
+                    return reply.setError(Protocol.Error.newBuilder().setCode(103).setMessage("permission denied")).build();
+                }
+                return reply.setSubscribe(Protocol.SubscribeResult.newBuilder().setExpires(getter).setTtl(1)).build();
+            };
+            if (client != null) {
+                client.close(1000);
+            }
+            newClient(null).connect();
+            SubscriptionOptions opts = new SubscriptionOptions();
+            if (getter) {
+                java.util.concurrent.atomic.AtomicInteger calls = new java.util.concurrent.atomic.AtomicInteger();
+                opts.setTokenGetter(new SubscriptionTokenGetter() {
+                    @Override
+                    public void getSubscriptionToken(SubscriptionTokenEvent event, TokenCallback cb) {
+                        cb.Done(null, "token" + calls.incrementAndGet());
+                    }
+                });
+            } else {
+                opts.setToken("static");
+            }
+            LinkedBlockingQueue<String> subEvents = new LinkedBlockingQueue<>();
+            Subscription sub = client.newSubscription("news", opts, new SubscriptionEventListener() {
+                @Override
+                public void onSubscribed(Subscription s, SubscribedEvent e) {
+                    subEvents.add("subscribed");
+                }
+
+                @Override
+                public void onUnsubscribed(Subscription s, UnsubscribedEvent e) {
+                    subEvents.add("unsubscribed:" + e.getCode());
+                }
+            });
+            sub.subscribe();
+            assertEquals("unsubscribed:103", subEvents.poll(5, TimeUnit.SECONDS));
+            sub.subscribe();
+            assertEquals("subscribed", subEvents.poll(5, TimeUnit.SECONDS));
+            if (getter) {
+                assertEquals("unsubscribed:103", subEvents.poll(5, TimeUnit.SECONDS));
+                sub.subscribe();
+                assertEquals("subscribed", subEvents.poll(5, TimeUnit.SECONDS));
+            }
+            assertEquals(getter ? java.util.Arrays.asList("token1", "token2", "token3", "token4")
+                    : java.util.Arrays.asList("static", "static"), new ArrayList<>(tokens));
+        }
+    }
 }
