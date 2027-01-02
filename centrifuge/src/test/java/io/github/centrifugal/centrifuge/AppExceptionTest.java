@@ -162,6 +162,41 @@ public class AppExceptionTest {
         assertNotNull("subscribed after the retry", nextEvent("subscribed"));
     }
 
+    /** An error handler that throws when the connect command isn't answered: the client retries. */
+    @Test
+    public void testThrowingErrorHandlerRetriesAnUnansweredConnect() throws Exception {
+        okhttp3.mockwebserver.MockWebServer silent = new okhttp3.mockwebserver.MockWebServer();
+        for (int i = 0; i < 10; i++) {
+            silent.enqueue(new okhttp3.mockwebserver.MockResponse().withWebSocketUpgrade(new okhttp3.WebSocketListener() {
+                @Override
+                public void onClosing(okhttp3.WebSocket webSocket, int code, String reason) {
+                    webSocket.close(code, null);
+                }
+            }));
+        }
+        silent.start();
+        try {
+            Options opts = fastOptions();
+            opts.setTimeout(300);
+            client = new Client(silent.url("/").toString().replace("http", "ws"), opts, new EventListener() {
+                @Override
+                public void onError(Client c, ErrorEvent e) {
+                    events.add("error:" + e.getError().getClass().getSimpleName());
+                    throw new IllegalStateException("handler bug");
+                }
+            });
+            client.connect();
+            assertNotNull("first attempt", silent.takeRequest(5, TimeUnit.SECONDS));
+            assertNotNull("second attempt", silent.takeRequest(5, TimeUnit.SECONDS));
+            assertNotNull("third attempt", silent.takeRequest(5, TimeUnit.SECONDS));
+            assertNotNull("the exception is reported", nextEvent("error:UnclassifiedError"));
+            assertEquals(ClientState.CONNECTING, client.getState());
+        } finally {
+            client.close(1000);
+            silent.shutdown();
+        }
+    }
+
     /** A connecting handler that throws doesn't stop connect(): reported, and connected. */
     @Test
     public void testThrowingConnectingHandlerDoesNotStopConnect() throws Exception {

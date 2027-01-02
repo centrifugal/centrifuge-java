@@ -1573,8 +1573,12 @@ public class Client {
                 if (Client.this.ws != connectWs || Client.this.getState() != ClientState.CONNECTING) {
                     return;
                 }
-                Client.this.handleConnectionError(e);
-                Client.this.processDisconnect(CONNECTING_TRANSPORT_CLOSED, "transport closed", true);
+                try {
+                    Client.this.handleConnectionError(e);
+                } finally {
+                    // Also when the error handler throws: no timer is left to retry.
+                    Client.this.processDisconnect(CONNECTING_TRANSPORT_CLOSED, "transport closed", true);
+                }
             });
         });
 
