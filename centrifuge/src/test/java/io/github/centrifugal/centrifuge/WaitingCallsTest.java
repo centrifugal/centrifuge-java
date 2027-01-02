@@ -15,6 +15,7 @@ import org.junit.Before;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNull;
 import static org.junit.Assert.assertTrue;
 
 /** Calls that wait while attempts fail or the client is closed, and a {@code since} without an epoch. */
@@ -99,6 +100,53 @@ public class WaitingCallsTest {
         assertTrue(connected.await(5, TimeUnit.SECONDS));
         client.close(1000);
         assertFailed(errors);
+    }
+
+    /** Calls of a subscribed subscription, and of the client in onDisconnected, whose turn comes after close(). */
+    @Test
+    public void testCallsBehindCloseEnd() throws Exception {
+        BlockingQueue<String> ended = new ArrayBlockingQueue<>(20);
+        CountDownLatch subscribed = new CountDownLatch(1);
+        client = new Client(server.url(), new Options(), new EventListener() {
+            @Override
+            public void onDisconnected(Client client, DisconnectedEvent event) {
+                client.send(new byte[]{1}, e -> ended.add("send " + (e != null)));
+                client.rpc("method", new byte[]{1}, (e, r) -> ended.add("rpc " + (e != null)));
+                client.publish("news", new byte[]{1}, (e, r) -> ended.add("publish " + (e != null)));
+                client.history("news", new HistoryOptions.Builder().build(), (e, r) -> ended.add("history " + (e != null)));
+                client.presence("news", (e, r) -> ended.add("presence " + (e != null)));
+                client.presenceStats("news", (e, r) -> ended.add("presenceStats " + (e != null)));
+            }
+        });
+        Subscription sub = client.newSubscription("news", new SubscriptionEventListener() {
+            @Override
+            public void onSubscribed(Subscription sub, SubscribedEvent event) {
+                // Both are queued before this handler returns: the publish gets its second turn after the close.
+                sub.publish(new byte[]{1}, (e, r) -> ended.add("sub.publish " + (e != null)));
+                new Thread(() -> {
+                    try {
+                        client.close(1000);
+                    } catch (InterruptedException ignored) {
+                    }
+                }).start();
+                try {
+                    Thread.sleep(200);
+                } catch (InterruptedException ignored) {
+                }
+                subscribed.countDown();
+            }
+        });
+        sub.subscribe();
+        client.connect();
+        assertTrue(subscribed.await(5, TimeUnit.SECONDS));
+        List<String> got = new ArrayList<>();
+        for (int i = 0; i < 7; i++) {
+            got.add(String.valueOf(ended.poll(2, TimeUnit.SECONDS)));
+        }
+        Collections.sort(got);
+        assertEquals(Arrays.asList("history true", "presence true", "presenceStats true", "publish true",
+                "rpc true", "send true", "sub.publish true"), got);
+        assertNull(ended.poll(100, TimeUnit.MILLISECONDS));
     }
 
     @Test

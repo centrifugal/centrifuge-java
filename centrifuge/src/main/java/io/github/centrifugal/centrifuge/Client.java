@@ -1027,6 +1027,15 @@ public class Client {
         }
     }
 
+    /** Queues the end of a failed call. After close() nothing can be queued: it ends here. */
+    private void submitOrRun(Runnable task) {
+        try {
+            this.executor.submit(task);
+        } catch (RejectedExecutionException e) {
+            task.run();
+        }
+    }
+
     private <T> void expire(CallFuture<T> f, long due) {
         if (f.isDone()) {
             return;
@@ -1826,7 +1835,7 @@ public class Client {
             this.cleanCommandFuture(cmd);
             cb.onDone(null);
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 this.cleanCommandFuture(cmd);
                 cb.onDone(e);
             });
@@ -1899,7 +1908,7 @@ public class Client {
                 cb.onDone(null, result);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
@@ -1941,7 +1950,7 @@ public class Client {
                 cb.onDone(null, result);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
@@ -2000,7 +2009,7 @@ public class Client {
                 cb.onDone(null, result);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
@@ -2040,7 +2049,7 @@ public class Client {
                 cb.onDone(null, result);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
@@ -2076,7 +2085,7 @@ public class Client {
                 cb.onDone(null, result);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
@@ -2105,7 +2114,7 @@ public class Client {
                 cb.onDone(null, replyResult);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
@@ -2135,7 +2144,7 @@ public class Client {
                 cb.onDone(null, replyResult);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
