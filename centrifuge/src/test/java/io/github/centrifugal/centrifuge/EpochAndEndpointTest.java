@@ -94,6 +94,20 @@ public class EpochAndEndpointTest {
         assertEquals("E1", resubscribe.getEpoch());
     }
 
+    /** A reconnect after a first reply without an epoch, with no publication in between. */
+    @Test
+    public void testResubscribesAfterFirstReplyWithoutEpoch() throws Exception {
+        server = new FakeCentrifugoServer();
+        server.onSubscribe = (channel, req) -> Protocol.SubscribeResult.newBuilder().setRecoverable(true).build();
+        server.start();
+        LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
+        recoverableSub(events);
+        server.disconnect(3001, "reconnect");
+        assertEquals("subscribed", events.poll(5, TimeUnit.SECONDS));
+        assertTrue(subscribeRequest(1).getRecover());
+        assertEquals("", subscribeRequest(1).getEpoch());
+    }
+
     /** A subscribe reply without an epoch doesn't drop the epoch already known. */
     @Test
     public void testReplyWithoutEpochKeepsKnownEpoch() throws Exception {
@@ -110,6 +124,131 @@ public class EpochAndEndpointTest {
         server.disconnect(3001, "reconnect");
         assertEquals("subscribed", events.poll(5, TimeUnit.SECONDS));
         assertEquals("E1", subscribeRequest(2).getEpoch());
+    }
+
+    /**
+     * Connects and reconnects twice, and returns the positions asked to recover from, as
+     * "offset epoch". The publication comes after the second reply.
+     */
+    private List<String> positionsAsked(boolean serverSide, Protocol.SubscribeResult second,
+                                        Protocol.Publication publication) throws Exception {
+        server = new FakeCentrifugoServer();
+        AtomicInteger replies = new AtomicInteger();
+        Protocol.SubscribeResult[] results = {position(10, "e1"), second, position(0, "")};
+        if (serverSide) {
+            server.onCommand = cmd -> !cmd.hasConnect() ? null : Protocol.Reply.newBuilder().setId(cmd.getId())
+                    .setConnect(Protocol.ConnectResult.newBuilder().setClient("fake-client")
+                            .putSubs("ch", results[Math.min(replies.getAndIncrement(), 2)])).build();
+        } else {
+            server.onSubscribe = (channel, req) -> results[Math.min(replies.getAndIncrement(), 2)];
+        }
+        server.start();
+        LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
+        if (serverSide) {
+            Options opts = new Options();
+            opts.setMinReconnectDelay(50);
+            opts.setMaxReconnectDelay(100);
+            client = new Client(server.url(), opts, new EventListener() {
+                @Override
+                public void onSubscribed(Client c, ServerSubscribedEvent e) {
+                    events.add("subscribed");
+                }
+
+                @Override
+                public void onPublication(Client c, ServerPublicationEvent e) {
+                    events.add("publication:" + e.getOffset());
+                }
+            });
+            client.connect();
+            assertEquals("subscribed", events.poll(5, TimeUnit.SECONDS));
+        } else {
+            recoverableSub(events);
+        }
+        server.disconnect(3001, "reconnect");
+        assertEquals("subscribed", events.poll(5, TimeUnit.SECONDS));
+        if (publication != null) {
+            server.sendPush(Protocol.Push.newBuilder().setChannel("ch").setPub(publication).build());
+            assertEquals("publication:" + publication.getOffset(), events.poll(5, TimeUnit.SECONDS));
+        }
+        server.disconnect(3001, "reconnect");
+        assertEquals("subscribed", events.poll(5, TimeUnit.SECONDS));
+
+        List<String> asked = new java.util.ArrayList<>();
+        for (Protocol.Command cmd : server.received()) {
+            Protocol.SubscribeRequest req = cmd.hasSubscribe() ? cmd.getSubscribe()
+                    : cmd.hasConnect() ? cmd.getConnect().getSubsMap().get("ch") : null;
+            if (req != null && req.getRecover()) {
+                asked.add(req.getOffset() + " " + req.getEpoch());
+            }
+        }
+        client.close(1000);
+        server.stop();
+        return asked;
+    }
+
+    private static Protocol.SubscribeResult position(long offset, String epoch) {
+        return Protocol.SubscribeResult.newBuilder().setRecoverable(true).setOffset(offset).setEpoch(epoch).build();
+    }
+
+    /**
+     * A reply with neither an offset nor an epoch has no position (the server knows no stream
+     * of the channel, e.g. its broker read from a replica that lags behind) and keeps the one
+     * known: otherwise publications are delivered again.
+     */
+    @Test
+    public void testReplyWithoutPositionKeepsTheKnownOne() throws Exception {
+        for (boolean serverSide : new boolean[]{false, true}) {
+            assertEquals(java.util.Arrays.asList("10 e1", "10 e1"),
+                    positionsAsked(serverSide, position(0, ""), null));
+        }
+    }
+
+    /**
+     * A reply without a position would keep the sentinel, and the next recovery would report
+     * a loss that didn't happen.
+     */
+    @Test
+    public void testInvalidatedStateWithoutPositionLeavesNoSentinel() throws Exception {
+        server = new FakeCentrifugoServer();
+        server.onSubscribe = (channel, req) -> position(0, "");
+        server.start();
+        Options opts = new Options();
+        opts.setMinReconnectDelay(50);
+        opts.setMaxReconnectDelay(100);
+        client = new Client(server.url(), opts, new EventListener() {
+        });
+        LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
+        Subscription sub = client.newSubscription("ch", new SubscriptionEventListener() {
+            @Override
+            public void onSubscribed(Subscription s, SubscribedEvent e) {
+                events.add("subscribed");
+            }
+        });
+        sub.invalidateState();
+        sub.subscribe();
+        client.connect();
+        assertEquals("subscribed", events.poll(5, TimeUnit.SECONDS));
+        server.disconnect(3001, "reconnect");
+        assertEquals("subscribed", events.poll(5, TimeUnit.SECONDS));
+        assertTrue(subscribeRequest(1).getRecover());
+        assertEquals(0, subscribeRequest(1).getOffset());
+        assertEquals("", subscribeRequest(1).getEpoch());
+    }
+
+    @Test
+    public void testReplyWithOnlyAnOffsetIsTaken() throws Exception {
+        for (boolean serverSide : new boolean[]{false, true}) {
+            assertEquals(java.util.Arrays.asList("10 e1", "5 "),
+                    positionsAsked(serverSide, position(5, ""), null));
+        }
+    }
+
+    @Test
+    public void testEpochOfANewStreamIsTaken() throws Exception {
+        for (boolean serverSide : new boolean[]{false, true}) {
+            assertEquals(java.util.Arrays.asList("10 e1", "1 e2"), positionsAsked(serverSide, position(0, ""),
+                    Protocol.Publication.newBuilder().setOffset(1).setEpoch("e2").build()));
+        }
     }
 
     /** An endpoint OkHttp can't open: a configuration error, and the client stays disconnected. */
