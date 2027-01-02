@@ -258,4 +258,70 @@ public class ConnectLifecycleTest {
         assertEquals(ClientState.CLOSED, client.getState());
         assertEquals("open connections", 0, server.openSockets());
     }
+
+    /** A token that comes after close() is ignored, not an exception in the app's thread. */
+    @Test
+    public void testTokenAfterCloseIsIgnored() throws Exception {
+        newClientWithGetter().connect();
+        TokenCallback cb = nextTokenRequest();
+        assertTrue("terminated", client.close(3000));
+        cb.Done(null, "late");
+        assertEquals(ClientState.CLOSED, client.getState());
+    }
+
+    /** The same for a subscription token and a subscription state. */
+    @Test
+    public void testSubscriptionResultsAfterCloseAreIgnored() throws Exception {
+        answerAfterClose(false);
+    }
+
+    /** Also when close() has not finished yet. */
+    @Test
+    public void testSubscriptionResultsDuringCloseAreIgnored() throws Exception {
+        answerAfterClose(true);
+    }
+
+    private void answerAfterClose(boolean closing) throws Exception {
+        LinkedBlockingQueue<StateCallback> stateRequests = new LinkedBlockingQueue<>();
+        client = new Client(server.url(), new Options(), new Recorder());
+        SubscriptionOptions tokenOpts = new SubscriptionOptions();
+        tokenOpts.setTokenGetter(new SubscriptionTokenGetter() {
+            @Override
+            public void getSubscriptionToken(SubscriptionTokenEvent event, TokenCallback cb) {
+                tokenRequests.add(cb);
+            }
+        });
+        SubscriptionOptions stateOpts = new SubscriptionOptions();
+        stateOpts.setStateGetter(new SubscriptionStateGetter() {
+            @Override
+            public void getSubscriptionState(SubscriptionGetStateEvent event, StateCallback cb) {
+                stateRequests.add(cb);
+            }
+        });
+        SubscriptionEventListener listener = new SubscriptionEventListener() {
+            @Override
+            public void onError(Subscription sub, SubscriptionErrorEvent e) {
+                events.add("subscription error");
+            }
+        };
+        client.newSubscription("token", tokenOpts, listener).subscribe();
+        client.newSubscription("state", stateOpts, listener).subscribe();
+        client.connect();
+        TokenCallback token = nextTokenRequest();
+        StateCallback state = stateRequests.poll(5, TimeUnit.SECONDS);
+        assertNotNull("state requested", state);
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(closing ? 1 : 0);
+        client.getExecutor().submit(() -> {
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+            }
+        });
+        client.close(closing ? 0 : 3000);
+        token.Done(new Exception("late"), null);
+        state.Done(new Exception("late"), null);
+        release.countDown();
+        assertTrue("terminated", client.close(3000));
+        assertEquals("errors in " + events, 0, java.util.Collections.frequency(events, "subscription error"));
+    }
 }

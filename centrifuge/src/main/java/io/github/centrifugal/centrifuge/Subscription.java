@@ -129,7 +129,7 @@ public class Subscription {
         }
         this.client.getExecutor().submit(() -> {
             final long epoch = ++Subscription.this.subscribeEpoch;
-            Client.fetchSubscriptionToken(Subscription.this.opts.getTokenGetter(), new SubscriptionTokenEvent(Subscription.this.getChannel()), (err, token) -> Subscription.this.client.getExecutor().submit(() -> {
+            Client.fetchSubscriptionToken(Subscription.this.opts.getTokenGetter(), new SubscriptionTokenEvent(Subscription.this.getChannel()), (err, token) -> Subscription.this.client.submitAnswer(() -> {
                 if (Subscription.this.subscribeEpoch != epoch) {
                     return;
                 }
@@ -435,7 +435,7 @@ public class Subscription {
         if (this.opts.getStateGetter() != null && !this.getRecover()) {
             final long epoch = ++this.subscribeEpoch;
             SubscriptionGetStateEvent getStateEvent = new SubscriptionGetStateEvent(this.channel);
-            Client.fetchSubscriptionState(this.opts.getStateGetter(), getStateEvent, (err, position) -> Subscription.this.client.getExecutor().submit(() -> {
+            Client.fetchSubscriptionState(this.opts.getStateGetter(), getStateEvent, (err, position) -> Subscription.this.client.submitAnswer(() -> {
                 if (Subscription.this.subscribeEpoch != epoch) {
                     return;
                 }
@@ -462,7 +462,7 @@ public class Subscription {
         if (this.token.equals("") && this.opts.getTokenGetter() != null) {
             final long epoch = ++this.subscribeEpoch;
             SubscriptionTokenEvent subscriptionTokenEvent = new SubscriptionTokenEvent(this.channel);
-            Client.fetchSubscriptionToken(this.opts.getTokenGetter(), subscriptionTokenEvent, (err, token) -> Subscription.this.client.getExecutor().submit(() -> {
+            Client.fetchSubscriptionToken(this.opts.getTokenGetter(), subscriptionTokenEvent, (err, token) -> Subscription.this.client.submitAnswer(() -> {
                 if (Subscription.this.subscribeEpoch != epoch) {
                     return;
                 }
