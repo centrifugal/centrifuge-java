@@ -197,6 +197,26 @@ public class AppExceptionTest {
         }
     }
 
+    /** An error handler that throws when the connect command can't be sent: the client stops visibly. */
+    @Test
+    public void testThrowingErrorHandlerStopsWhenConnectCannotBeSent() throws Exception {
+        Options opts = fastOptions();
+        opts.setToken(null); // Sending the connect command throws.
+        client = new Client(server.url(), opts, new EventListener() {
+            @Override
+            public void onDisconnected(Client c, DisconnectedEvent e) {
+                events.add("disconnected:" + e.getCode());
+            }
+
+            @Override
+            public void onError(Client c, ErrorEvent e) {
+                throw new IllegalStateException("handler bug");
+            }
+        });
+        client.connect();
+        assertEquals("disconnected:" + Client.DISCONNECTED_BAD_PROTOCOL, nextEvent("disconnected:"));
+    }
+
     /** A connecting handler that throws doesn't stop connect(): reported, and connected. */
     @Test
     public void testThrowingConnectingHandlerDoesNotStopConnect() throws Exception {

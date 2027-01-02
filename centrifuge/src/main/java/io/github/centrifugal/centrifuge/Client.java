@@ -802,8 +802,11 @@ public class Client {
                             // onError event instead of dying silently inside the
                             // executor — see issue #20.
                             e.printStackTrace();
-                            Client.this.listener.onError(Client.this, new ErrorEvent(new UnclassifiedError(e)));
-                            Client.this.processDisconnect(DISCONNECTED_BAD_PROTOCOL, "bad protocol (open)", false);
+                            try {
+                                Client.this.listener.onError(Client.this, new ErrorEvent(new UnclassifiedError(e)));
+                            } finally {
+                                Client.this.processDisconnect(DISCONNECTED_BAD_PROTOCOL, "bad protocol (open)", false);
+                            }
                         }
                     });
                 } catch (RejectedExecutionException ignored) {
