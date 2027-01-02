@@ -7,7 +7,9 @@ import java.util.HashMap;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -49,8 +51,13 @@ public class Client {
     private com.google.protobuf.ByteString data;
     private final EventListener listener;
     private final Map<Integer, CallFuture<Protocol.Reply>> futures = new ConcurrentHashMap<>();
-    private final Map<Integer, Protocol.Command> connectCommands = new ConcurrentHashMap<>();
-    private final Map<Integer, Protocol.Command> connectAsyncCommands = new ConcurrentHashMap<>();
+    // Every call that hasn't ended, also one that waits for a subscription: close() ends them.
+    private final Set<CallFuture<?>> calls = ConcurrentHashMap.newKeySet();
+    /**
+     * Commands that wait for the connection, sent in the order the app made the calls:
+     * that of their IDs.
+     */
+    private final Map<Integer, Protocol.Command> connectCommands = new ConcurrentSkipListMap<>();
 
     private volatile ClientState state = ClientState.DISCONNECTED;
     private final Map<String, Subscription> subs = new ConcurrentHashMap<>();
@@ -420,6 +427,10 @@ public class Client {
                 // writing: its timer, of a second at most, is the only one that still runs.
                 Client.this.scheduler.getQueue().retainAll(Client.this.closingTransports.values());
                 Client.this.scheduler.shutdown();
+                // Those that wait for a subscription are left: their timeouts won't run anymore.
+                for (CallFuture<?> f : new ArrayList<>(Client.this.calls)) {
+                    f.completeExceptionally(new IOException());
+                }
                 // Initiate executor shutdown as the final step. New submits
                 // will be rejected, but already-queued cleanup tasks still run.
                 Client.this.executor.shutdown();
@@ -472,7 +483,7 @@ public class Client {
                 // Calls made while disconnected wait for a connection: disconnect() and
                 // close() end that wait. Before, they waited for their timeout, and after
                 // close() (whose scheduler no longer runs timers) forever.
-                this.failPendingCalls();
+                this.failPendingCalls(false);
             }
             return;
         }
@@ -554,10 +565,19 @@ public class Client {
         }
     }
 
-    private void failPendingCalls() {
+    /**
+     * Fails the calls and drops their registry entries. When the client reconnects, those
+     * that weren't sent yet are kept: they wait for the next connection, up to their
+     * timeout (as centrifuge-js).
+     */
+    private void failPendingCalls(boolean keepWaiting) {
         // From a copy: a failure handler may register a new call.
-        for (CallFuture<Protocol.Reply> f : new ArrayList<>(this.futures.values())) {
-            f.completeExceptionally(new IOException());
+        for (Map.Entry<Integer, CallFuture<Protocol.Reply>> entry : new ArrayList<>(this.futures.entrySet())) {
+            if (keepWaiting && this.connectCommands.containsKey(entry.getKey())) {
+                continue;
+            }
+            this.futures.remove(entry.getKey());
+            entry.getValue().completeExceptionally(new IOException());
         }
     }
 
@@ -577,15 +597,10 @@ public class Client {
             }
         }
 
-        this.failPendingCalls();
-        // Drop the pending command registry along with the futures: no reply can
-        // arrive for a connection that is gone, and command IDs are never reused.
-        // Failure handlers do remove their own entry, but only after re-checking
-        // that the client is still CONNECTED — which it no longer is at this point
-        // (the state was set above), so subscribe/unsubscribe entries would stay
-        // behind forever and accumulate one per in-flight command per reconnect.
-        // Matches centrifuge-js, which resets _callbacks in _clearOutgoingRequests.
-        this.futures.clear();
+        // Their registry entries go too: no reply can arrive for a connection that is gone,
+        // and command IDs are never reused. Failure handlers do remove their own entry, but
+        // only after re-checking that the client is still CONNECTED, which it no longer is.
+        this.failPendingCalls(shouldReconnect);
 
         if (previousState == ClientState.CONNECTED) {
             for (String channel : new ArrayList<>(this.serverSubs.keySet())) {
@@ -989,7 +1004,9 @@ public class Client {
             timer = null;
         }
         final ScheduledFuture<?> armed = timer;
+        this.calls.add(f);
         f.whenComplete((result, error) -> {
+            this.calls.remove(f);
             if (armed != null) {
                 armed.cancel(false);
             }
@@ -1004,6 +1021,19 @@ public class Client {
                 this.reportUncaught(t);
             }
         });
+        if (armed == null) {
+            // Made before close() returned, but its turn came after: nothing else would end it.
+            f.completeExceptionally(new IOException());
+        }
+    }
+
+    /** Queues the end of a failed call. After close() nothing can be queued: it ends here. */
+    private void submitOrRun(Runnable task) {
+        try {
+            this.executor.submit(task);
+        } catch (RejectedExecutionException e) {
+            task.run();
+        }
     }
 
     private <T> void expire(CallFuture<T> f, long due) {
@@ -1419,32 +1449,20 @@ public class Client {
 
         for (Map.Entry<Integer, Protocol.Command> entry : this.connectCommands.entrySet()) {
             Protocol.Command cmd = entry.getValue();
+            CallFuture<Protocol.Reply> f = this.futures.get(cmd.getId());
             boolean sent = this.ws.send(ByteString.of(this.serializeCommand(cmd)));
+            if (f == null) {
+                continue;
+            }
             if (!sent) {
-                CallFuture<Protocol.Reply> f = this.futures.get(cmd.getId());
-                if (f != null) {
-                    f.completeExceptionally(new IOException());
-                }
+                f.completeExceptionally(new IOException());
+            } else if (cmd.hasSend()) {
+                // The server doesn't answer a send.
+                f.complete(null);
             }
         }
 
         this.connectCommands.clear();
-
-        for (Map.Entry<Integer, Protocol.Command> entry : this.connectAsyncCommands.entrySet()) {
-            Protocol.Command cmd = entry.getValue();
-            CallFuture<Protocol.Reply> f = this.futures.get(cmd.getId());
-            boolean sent = this.ws.send(ByteString.of(this.serializeCommand(cmd)));
-            if (!sent) {
-                if (f != null) {
-                    f.completeExceptionally(new IOException());
-                }
-            } else {
-                if (f != null) {
-                    f.complete(null);
-                }
-            }
-        }
-        this.connectAsyncCommands.clear();
 
         if (this.pingTask != null) {
             // One no-ping timer per connection: never leave an earlier one armed.
@@ -1817,14 +1835,14 @@ public class Client {
             this.cleanCommandFuture(cmd);
             cb.onDone(null);
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 this.cleanCommandFuture(cmd);
                 cb.onDone(e);
             });
         });
 
         if (this.getState() != ClientState.CONNECTED) {
-            this.connectAsyncCommands.put(cmd.getId(), cmd);
+            this.connectCommands.put(cmd.getId(), cmd);
         } else {
             boolean sent = this.ws.send(ByteString.of(this.serializeCommand(cmd)));
             if (!sent) {
@@ -1853,12 +1871,7 @@ public class Client {
 
     private void cleanCommandFuture(Protocol.Command cmd) {
         this.futures.remove(cmd.getId());
-        if (this.connectCommands.get(cmd.getId()) != null) {
-            this.connectCommands.remove(cmd.getId());
-        }
-        if (Client.this.connectAsyncCommands.get(cmd.getId()) != null) {
-            Client.this.connectAsyncCommands.remove(cmd.getId());
-        }
+        this.connectCommands.remove(cmd.getId());
     }
 
     /**
@@ -1895,7 +1908,7 @@ public class Client {
                 cb.onDone(null, result);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
@@ -1937,7 +1950,7 @@ public class Client {
                 cb.onDone(null, result);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
@@ -1996,7 +2009,7 @@ public class Client {
                 cb.onDone(null, result);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
@@ -2036,7 +2049,7 @@ public class Client {
                 cb.onDone(null, result);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
@@ -2072,7 +2085,7 @@ public class Client {
                 cb.onDone(null, result);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
@@ -2101,7 +2114,7 @@ public class Client {
                 cb.onDone(null, replyResult);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });
@@ -2131,7 +2144,7 @@ public class Client {
                 cb.onDone(null, replyResult);
             }
         }, e -> {
-            this.executor.submit(() -> {
+            this.submitOrRun(() -> {
                 Client.this.cleanCommandFuture(cmd);
                 cb.onDone(e, null);
             });

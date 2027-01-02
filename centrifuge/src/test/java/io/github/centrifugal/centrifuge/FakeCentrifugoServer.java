@@ -89,10 +89,16 @@ public final class FakeCentrifugoServer {
 
     private final List<Protocol.Command> deferredCommands = Collections.synchronizedList(new ArrayList<>());
 
+    /** How many of the next connections are refused. */
+    public final java.util.concurrent.atomic.AtomicInteger refuse = new java.util.concurrent.atomic.AtomicInteger();
+
     public void start() throws IOException {
         server.setDispatcher(new Dispatcher() {
             @Override
             public MockResponse dispatch(RecordedRequest request) {
+                if (refuse.getAndUpdate(n -> Math.max(0, n - 1)) > 0) {
+                    return new MockResponse().setResponseCode(503);
+                }
                 // Every connection (initial + reconnects) gets a fresh upgrade.
                 return new MockResponse().withWebSocketUpgrade(new ServerListener());
             }

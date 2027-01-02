@@ -5,13 +5,13 @@ import io.github.centrifugal.centrifuge.internal.protocol.Protocol;
 public class StreamPosition {
     private long offset;
 
-    private String epoch;
+    private String epoch = "";
 
     public StreamPosition() {}
 
     public StreamPosition(long offset, String epoch) {
         this.offset = offset;
-        this.epoch = epoch;
+        this.epoch = epoch == null ? "" : epoch;
     }
 
     long getOffset() {
