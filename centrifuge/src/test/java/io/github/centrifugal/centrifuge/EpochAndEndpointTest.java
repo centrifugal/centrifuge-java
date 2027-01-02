@@ -13,6 +13,7 @@ import org.junit.After;
 import org.junit.Test;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertNotNull;
 import static org.junit.Assert.assertTrue;
 
@@ -233,6 +234,61 @@ public class EpochAndEndpointTest {
         assertTrue(subscribeRequest(1).getRecover());
         assertEquals(0, subscribeRequest(1).getOffset());
         assertEquals("", subscribeRequest(1).getEpoch());
+    }
+
+    /** Otherwise every resubscribe reports a failed recovery, though nothing was lost. */
+    @Test
+    public void testChannelWithoutRecoveryIsNotAskedToRecoverAgain() throws Exception {
+        for (boolean withGetter : new boolean[]{false, true}) {
+            server = new FakeCentrifugoServer();
+            AtomicInteger replies = new AtomicInteger();
+            server.onSubscribe = (channel, req) -> replies.incrementAndGet() < 3
+                    ? Protocol.SubscribeResult.getDefaultInstance() : position(0, "");
+            server.start();
+            Options opts = new Options();
+            opts.setMinReconnectDelay(50);
+            opts.setMaxReconnectDelay(100);
+            client = new Client(server.url(), opts, new EventListener() {
+            });
+            AtomicInteger calls = new AtomicInteger();
+            SubscriptionOptions subOpts = new SubscriptionOptions();
+            if (withGetter) {
+                subOpts.setStateGetter(new SubscriptionStateGetter() {
+                    @Override
+                    public void getSubscriptionState(SubscriptionGetStateEvent event, StateCallback cb) {
+                        calls.incrementAndGet();
+                        cb.Done(null, new StreamPosition(3, "e"));
+                    }
+                });
+            } else {
+                subOpts.setSince(new StreamPosition(3, "e"));
+            }
+            LinkedBlockingQueue<String> events = new LinkedBlockingQueue<>();
+            client.newSubscription("ch", subOpts, new SubscriptionEventListener() {
+                @Override
+                public void onSubscribed(Subscription s, SubscribedEvent e) {
+                    events.add("subscribed");
+                }
+            }).subscribe();
+            client.connect();
+            assertEquals("subscribed", events.poll(5, TimeUnit.SECONDS));
+            server.disconnect(3001, "reconnect");
+            assertEquals("subscribed", events.poll(5, TimeUnit.SECONDS));
+            assertTrue(subscribeRequest(0).getRecover());
+            assertFalse("state getter " + withGetter, subscribeRequest(1).getRecover());
+            assertEquals(withGetter ? 1 : 0, calls.get());
+            // An invalidation isn't lost: recovery enabled later would succeed although the
+            // state is outdated.
+            server.unsubscribePush("ch", 2502, "state invalidated");
+            assertEquals("subscribed", events.poll(5, TimeUnit.SECONDS));
+            server.disconnect(3001, "reconnect");
+            assertEquals("subscribed", events.poll(5, TimeUnit.SECONDS));
+            assertTrue(subscribeRequest(3).getRecover());
+            assertEquals(0, subscribeRequest(3).getOffset());
+            assertEquals("_", subscribeRequest(3).getEpoch());
+            client.close(1000);
+            server.stop();
+        }
     }
 
     @Test

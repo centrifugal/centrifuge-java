@@ -15,6 +15,9 @@ public class Subscription {
     final private String channel;
     final private SubscriptionOptions opts;
     private boolean recover;
+    // Since or the state getter gave a position: the getter isn't called until the server
+    // refuses to recover from it.
+    private boolean stateLoaded;
     private long offset;
     private String epoch = "";
     final private SubscriptionEventListener listener;
@@ -63,6 +66,7 @@ public class Subscription {
             this.offset = opts.getSince().getOffset();
             this.epoch = opts.getSince().getEpoch();
             this.recover = true;
+            this.stateLoaded = true;
         }
     }
 
@@ -256,9 +260,9 @@ public class Subscription {
         // resubscribe backoff step.
         this.clearSubscribingState();
         this.setState(SubscriptionState.SUBSCRIBED);
-        if (result.getRecoverable()) {
-            this.recover = true;
-        }
+        // The flag comes from every reply: a channel without recovery isn't asked to recover
+        // again, or every resubscribe would report a failed recovery though nothing was lost.
+        this.recover = result.getRecoverable();
         this.deltaNegotiated = result.getDelta();
         // Channel compaction: register the numeric channel ID assigned by the
         // server (0 when not negotiated — also clears a stale ID from a previous
@@ -308,6 +312,7 @@ public class Subscription {
             // Unrecoverable position with state getter: reset position so the next
             // subscribe attempt calls the getter to reload app state from scratch.
             this.recover = false;
+            this.stateLoaded = false;
             this.setOffset(0);
             this.setEpoch("");
             this.setPrevData(null);
@@ -432,7 +437,7 @@ public class Subscription {
         // reset due to unrecoverable position error 112). On normal reconnects with
         // a valid saved position we skip the getter and let the server try recovery —
         // the getter is only called again if recovery fails.
-        if (this.opts.getStateGetter() != null && !this.getRecover()) {
+        if (this.opts.getStateGetter() != null && !this.stateLoaded) {
             final long epoch = ++this.subscribeEpoch;
             SubscriptionGetStateEvent getStateEvent = new SubscriptionGetStateEvent(this.channel);
             Client.fetchSubscriptionState(this.opts.getStateGetter(), getStateEvent, (err, position) -> Subscription.this.client.submitAnswer(() -> {
@@ -449,6 +454,7 @@ public class Subscription {
                     return;
                 }
                 Subscription.this.recover = true;
+                Subscription.this.stateLoaded = true;
                 Subscription.this.setOffset(position.getOffset());
                 Subscription.this.setEpoch(position.getEpoch() == null ? "" : position.getEpoch());
                 Subscription.this.continueSubscribe();
@@ -715,9 +721,12 @@ public class Subscription {
             this.token = "";
         }
         // Only for a subscription with a position: a reply without one keeps what is stored,
-        // and the sentinel would report a loss that didn't happen.
+        // and the sentinel would report a loss that didn't happen. A reply without recovery
+        // clears the recover flag, but leaves the position.
+        if (this.recover || this.stateLoaded || this.offset > 0 || !this.epoch.isEmpty()) {
+            this.epoch = "_";
+        }
         this.offset = 0;
-        this.epoch = this.recover ? "_" : "";
         this.prevData = null;
         this.setPushId(0);
     }
