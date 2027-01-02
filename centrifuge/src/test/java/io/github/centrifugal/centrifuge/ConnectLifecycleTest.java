@@ -201,4 +201,61 @@ public class ConnectLifecycleTest {
         assertEquals(ClientState.CLOSED, client.getState());
         assertEquals("open connections after close()", 0, server.openSockets());
     }
+
+    /** A reconnect timer that fired before disconnect() and connect() ran starts no second attempt. */
+    @Test
+    public void testStaleReconnectTimerStartsNoAttempt() throws Exception {
+        java.util.concurrent.CountDownLatch release = new java.util.concurrent.CountDownLatch(1);
+        Options opts = new Options();
+        opts.setMinReconnectDelay(300);
+        opts.setMaxReconnectDelay(300);
+        opts.setTokenGetter(new ConnectionTokenGetter() {
+            @Override
+            public void getConnectionToken(ConnectionTokenEvent event, TokenCallback cb) {
+                tokenRequests.add(cb);
+            }
+        });
+        client = new Client(server.url(), opts, new Recorder());
+        client.connect();
+        nextTokenRequest().Done(new Exception("no token now"), null);
+        awaitEvent("error:TokenError", 1);
+        Thread.sleep(50);
+        // A slow handler, while the timer fires.
+        client.getExecutor().submit(() -> {
+            try {
+                release.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException ignored) {
+            }
+        });
+        client.disconnect();
+        client.connect();
+        Thread.sleep(600);
+        release.countDown();
+        nextTokenRequest();
+        assertEquals("a second token request", null, tokenRequests.poll(700, TimeUnit.MILLISECONDS));
+    }
+
+    /** close() closes for good also when the onDisconnected handler connects and throws. */
+    @Test
+    public void testCloseWithThrowingDisconnectedHandler() throws Exception {
+        client = new Client(server.url(), new Options(), new Recorder() {
+            @Override
+            public void onDisconnected(Client c, DisconnectedEvent e) {
+                c.connect();
+                throw new IllegalStateException("a bug of the app");
+            }
+
+            @Override
+            public void onError(Client c, ErrorEvent e) {
+                events.add("error in " + c.getState());
+            }
+        });
+        client.connect();
+        awaitEvent("connected", 1);
+        assertTrue("terminated", client.close(3000));
+        Thread.sleep(300);
+        awaitEvent("error in DISCONNECTED", 1);
+        assertEquals(ClientState.CLOSED, client.getState());
+        assertEquals("open connections", 0, server.openSockets());
+    }
 }

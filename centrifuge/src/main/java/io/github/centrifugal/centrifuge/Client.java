@@ -393,7 +393,12 @@ public class Client {
                 // (e.g. re-submits from call error handlers) get queued before
                 // we mark the executor shutdown.
                 WebSocket last = Client.this.ws;
-                Client.this.processDisconnect(DISCONNECTED_DISCONNECT_CALLED, "client closed", false);
+                try {
+                    Client.this.processDisconnect(DISCONNECTED_DISCONNECT_CALLED, "client closed", false);
+                } catch (Throwable t) {
+                    // An onDisconnected handler threw: reported, and closed all the same.
+                    Client.this.reportUncaught(t);
+                }
                 Client.this.setState(ClientState.CLOSED);
                 if (last != null) {
                     // The teardown sent a close frame; don't wait for the peer.
@@ -1023,9 +1028,10 @@ public class Client {
         this.listener.onError(this, new ErrorEvent(t));
     }
 
-    private void startReconnecting() {
+    private void startReconnecting(int attempt) {
         Client.this.executor.submit(() -> {
-            if (Client.this.getState() != ClientState.CONNECTING) {
+            // A disconnect() and connect() of the app may have run before this task.
+            if (Client.this.connectAttempt != attempt || Client.this.getState() != ClientState.CONNECTING) {
                 return;
             }
             Client.this._connect();
@@ -1039,8 +1045,9 @@ public class Client {
         if (this.reconnectTask != null) {
             this.reconnectTask.cancel(false);
         }
+        final int attempt = this.connectAttempt;
         this.reconnectTask = this.scheduler.schedule(
-                Client.this::startReconnecting,
+                () -> Client.this.startReconnecting(attempt),
                 Client.this.backoff.duration(this.reconnectAttempts, this.opts.getMinReconnectDelay(), this.opts.getMaxReconnectDelay()),
                 TimeUnit.MILLISECONDS
         );
