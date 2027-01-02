@@ -1,0 +1,171 @@
+package io.github.centrifugal.centrifuge;
+
+import java.io.IOException;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.LinkedBlockingQueue;
+import java.util.concurrent.TimeUnit;
+
+import io.github.centrifugal.centrifuge.internal.protocol.Protocol;
+import org.junit.After;
+import org.junit.Before;
+import org.junit.Test;
+
+import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertNotNull;
+import static org.junit.Assert.assertTrue;
+
+/** When the client opens its connection, and that it opens none after close(). */
+public class ConnectLifecycleTest {
+
+    private FakeCentrifugoServer server;
+    private Client client;
+    private final List<String> events = new CopyOnWriteArrayList<>();
+    private final LinkedBlockingQueue<TokenCallback> tokenRequests = new LinkedBlockingQueue<>();
+
+    @Before
+    public void setUp() throws IOException {
+        server = new FakeCentrifugoServer();
+        server.start();
+    }
+
+    @After
+    public void tearDown() throws InterruptedException {
+        if (client != null) {
+            client.close(1000);
+        }
+        server.stop();
+    }
+
+    private class Recorder extends EventListener {
+        @Override
+        public void onConnecting(Client c, ConnectingEvent e) {
+            events.add("connecting:" + e.getCode());
+        }
+
+        @Override
+        public void onConnected(Client c, ConnectedEvent e) {
+            events.add("connected");
+        }
+
+        @Override
+        public void onDisconnected(Client c, DisconnectedEvent e) {
+            events.add("disconnected:" + e.getCode());
+        }
+
+        @Override
+        public void onError(Client c, ErrorEvent e) {
+            events.add("error:" + e.getError().getClass().getSimpleName());
+        }
+    }
+
+    /** A client whose token getter answers only when the test does. */
+    private Client newClientWithGetter() {
+        Options opts = new Options();
+        opts.setMinReconnectDelay(50);
+        opts.setMaxReconnectDelay(100);
+        opts.setTokenGetter(new ConnectionTokenGetter() {
+            @Override
+            public void getConnectionToken(ConnectionTokenEvent event, TokenCallback cb) {
+                tokenRequests.add(cb);
+            }
+        });
+        client = new Client(server.url(), opts, new Recorder());
+        return client;
+    }
+
+    private TokenCallback nextTokenRequest() throws InterruptedException {
+        TokenCallback cb = tokenRequests.poll(5, TimeUnit.SECONDS);
+        assertNotNull("token requested", cb);
+        return cb;
+    }
+
+    private void awaitEvent(String event, int times) throws InterruptedException {
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+        while (java.util.Collections.frequency(events, event) < times && System.nanoTime() < deadline) {
+            Thread.sleep(10);
+        }
+        assertTrue(event + " in " + events, java.util.Collections.frequency(events, event) >= times);
+    }
+
+    private List<String> connectTokens() {
+        List<String> out = new java.util.ArrayList<>();
+        for (Protocol.Command cmd : server.received()) {
+            if (cmd.hasConnect()) {
+                out.add(cmd.getConnect().getToken());
+            }
+        }
+        return out;
+    }
+
+    /**
+     * The server closes a connection that sends no connect command in time (Centrifugo: 3502
+     * after 10 s), and that code stops the client. So the token comes first, then the connection.
+     */
+    @Test
+    public void testTokenIsRequestedBeforeTheConnectionIsOpened() throws Exception {
+        newClientWithGetter().connect();
+        TokenCallback cb = nextTokenRequest();
+        Thread.sleep(500);
+        assertEquals("connections opened while the token is awaited", 0, server.openSockets());
+
+        cb.Done(null, "token");
+        awaitEvent("connected", 1);
+        assertEquals(java.util.Arrays.asList("connecting:0", "connected"), events);
+        assertEquals(java.util.Arrays.asList("token"), connectTokens());
+    }
+
+    /** An error of the getter is reported and the token requested again after the delay. */
+    @Test
+    public void testTokenErrorIsRetriedWithoutAConnection() throws Exception {
+        newClientWithGetter().connect();
+        nextTokenRequest().Done(new IOException("backend is down"), null);
+        TokenCallback second = nextTokenRequest();
+        assertEquals(java.util.Arrays.asList("connecting:0", "error:TokenError"), events);
+        assertEquals(0, server.openSockets());
+
+        second.Done(null, "token");
+        awaitEvent("connected", 1);
+        assertEquals(java.util.Arrays.asList("token"), connectTokens());
+    }
+
+    /** A token requested before disconnect() is not used by the attempt of a later connect(). */
+    @Test
+    public void testTokenOfAnEndedAttemptIsIgnored() throws Exception {
+        newClientWithGetter().connect();
+        TokenCallback first = nextTokenRequest();
+        client.disconnect();
+        client.connect();
+        TokenCallback second = nextTokenRequest();
+
+        first.Done(null, "old");
+        Thread.sleep(300);
+        assertEquals(0, server.openSockets());
+
+        second.Done(null, "new");
+        awaitEvent("connected", 1);
+        Thread.sleep(200);
+        assertEquals(java.util.Arrays.asList("new"), connectTokens());
+        assertEquals(1, server.openSockets());
+    }
+
+    /** connect() from the event that close() causes must not open a connection nobody closes. */
+    @Test
+    public void testConnectInDisconnectedHandlerOfCloseDoesNothing() throws Exception {
+        client = new Client(server.url(), new Options(), new Recorder() {
+            @Override
+            public void onDisconnected(Client c, DisconnectedEvent e) {
+                super.onDisconnected(c, e);
+                c.connect();
+            }
+        });
+        client.connect();
+        awaitEvent("connected", 1);
+
+        assertTrue("closed", client.close(5000));
+        Thread.sleep(500);
+        assertEquals(java.util.Arrays.asList("connecting:0", "connected", "disconnected:0"), events);
+        assertEquals(ClientState.CLOSED, client.getState());
+        assertEquals("open connections after close()", 0, server.openSockets());
+    }
+}
