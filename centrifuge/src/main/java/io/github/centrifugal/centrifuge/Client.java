@@ -1372,7 +1372,12 @@ public class Client {
                 this.serverSubs.put(channel, serverSub);
             }
             serverSub.setRecoverable(subResult.getRecoverable());
-            serverSub.setLastEpoch(subResult.getEpoch());
+            // A reply without a position keeps the one known already, as for client-side
+            // subscriptions.
+            if (subResult.getOffset() > 0 || !subResult.getEpoch().isEmpty()) {
+                serverSub.setLastOffset(subResult.getOffset());
+                serverSub.setLastEpoch(subResult.getEpoch());
+            }
 
             byte[] data = null;
             if (subResult.getData() != null) {
@@ -1391,11 +1396,12 @@ public class Client {
                     publicationEvent.setOffset(publication.getOffset());
                     if (publication.getOffset() > 0) {
                         serverSub.setLastOffset(publication.getOffset());
+                        if (!publication.getEpoch().isEmpty()) {
+                            serverSub.setLastEpoch(publication.getEpoch());
+                        }
                     }
                     this.listener.onPublication(this, publicationEvent);
                 }
-            } else {
-                serverSub.setLastOffset(subResult.getOffset());
             }
         }
 
@@ -1636,8 +1642,7 @@ public class Client {
                 if (pub.getOffset() > 0) {
                     serverSub.setLastOffset(pub.getOffset());
                     // As for client-side subscriptions.
-                    String knownEpoch = serverSub.getEpoch();
-                    if ((knownEpoch == null || knownEpoch.isEmpty()) && !pub.getEpoch().isEmpty()) {
+                    if (!pub.getEpoch().isEmpty()) {
                         serverSub.setLastEpoch(pub.getEpoch());
                     }
                 }
