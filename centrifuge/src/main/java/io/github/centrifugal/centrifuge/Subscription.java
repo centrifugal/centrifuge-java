@@ -1,8 +1,7 @@
 package io.github.centrifugal.centrifuge;
 
 import java.util.Map;
-import java.util.UUID;
-import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 
@@ -22,7 +21,9 @@ public class Subscription {
     private String epoch = "";
     final private SubscriptionEventListener listener;
     private volatile SubscriptionState state = SubscriptionState.UNSUBSCRIBED;
-    final private Map<String, CallFuture<Throwable>> futures = new ConcurrentHashMap<>();
+    /** Calls that wait for the subscription, made in the order of the keys. */
+    final private Map<Long, CallFuture<Throwable>> futures = new ConcurrentSkipListMap<>();
+    private long lastCall; // Used on the client's executor only.
     private final Backoff backoff;
     private ScheduledFuture<?> refreshTask;
     private ScheduledFuture<?> resubscribeTask;
@@ -292,7 +293,7 @@ public class Subscription {
             this.client.handlePub(this.channel, publication);
         }
 
-        for(Map.Entry<String, CallFuture<Throwable>> entry: this.futures.entrySet()) {
+        for(Map.Entry<Long, CallFuture<Throwable>> entry: this.futures.entrySet()) {
             CallFuture<Throwable> f = entry.getValue();
             f.complete(null);
         }
@@ -541,7 +542,7 @@ public class Subscription {
         if (sendUnsubscribe) {
             this.client.sendUnsubscribe(this.getChannel());
         }
-        for(Map.Entry<String, CallFuture<Throwable>> entry: this.futures.entrySet()) {
+        for(Map.Entry<Long, CallFuture<Throwable>> entry: this.futures.entrySet()) {
             CallFuture<Throwable> f = entry.getValue();
             f.complete(new SubscriptionStateError(this.getState()));
         }
@@ -591,17 +592,17 @@ public class Subscription {
 
     private void publishSynchronized(byte[] data, ResultCallback<PublishResult> cb) {
         CallFuture<Throwable> f = new CallFuture<>();
-        String uuid = UUID.randomUUID().toString();
-        this.futures.put(uuid, f);
+        long call = ++this.lastCall;
+        this.futures.put(call, f);
         this.client.settle(f, err -> {
             if (err != null) {
                 cb.onDone(err, null);
                 return;
             }
-            this.futures.remove(uuid);
+            this.futures.remove(call);
             this.client.publish(this.getChannel(), data, cb);
         }, e -> {
-            Subscription.this.futures.remove(uuid);
+            Subscription.this.futures.remove(call);
             cb.onDone(e, null);
         });
         if (this.getState() == SubscriptionState.SUBSCRIBED) {
@@ -615,17 +616,17 @@ public class Subscription {
 
     private void historySynchronized(HistoryOptions opts, ResultCallback<HistoryResult> cb) {
         CallFuture<Throwable> f = new CallFuture<>();
-        String uuid = UUID.randomUUID().toString();
-        this.futures.put(uuid, f);
+        long call = ++this.lastCall;
+        this.futures.put(call, f);
         this.client.settle(f, err -> {
             if (err != null) {
                 cb.onDone(err, null);
                 return;
             }
-            this.futures.remove(uuid);
+            this.futures.remove(call);
             this.client.history(this.getChannel(), opts, cb);
         }, e -> {
-            Subscription.this.futures.remove(uuid);
+            Subscription.this.futures.remove(call);
             cb.onDone(e, null);
         });
         if (this.getState() == SubscriptionState.SUBSCRIBED) {
@@ -639,17 +640,17 @@ public class Subscription {
 
     private void presenceSynchronized(ResultCallback<PresenceResult> cb) {
         CallFuture<Throwable> f = new CallFuture<>();
-        String uuid = UUID.randomUUID().toString();
-        this.futures.put(uuid, f);
+        long call = ++this.lastCall;
+        this.futures.put(call, f);
         this.client.settle(f, err -> {
             if (err != null) {
                 cb.onDone(err, null);
                 return;
             }
-            this.futures.remove(uuid);
+            this.futures.remove(call);
             this.client.presence(this.getChannel(), cb);
         }, e -> {
-            Subscription.this.futures.remove(uuid);
+            Subscription.this.futures.remove(call);
             cb.onDone(e, null);
         });
         if (this.getState() == SubscriptionState.SUBSCRIBED) {
@@ -663,17 +664,17 @@ public class Subscription {
 
     private void presenceStatsSynchronized(ResultCallback<PresenceStatsResult> cb) {
         CallFuture<Throwable> f = new CallFuture<>();
-        String uuid = UUID.randomUUID().toString();
-        this.futures.put(uuid, f);
+        long call = ++this.lastCall;
+        this.futures.put(call, f);
         this.client.settle(f, err -> {
             if (err != null) {
                 cb.onDone(err, null);
                 return;
             }
-            this.futures.remove(uuid);
+            this.futures.remove(call);
             this.client.presenceStats(this.getChannel(), cb);
         }, e -> {
-            Subscription.this.futures.remove(uuid);
+            Subscription.this.futures.remove(call);
             cb.onDone(e, null);
         });
         if (this.getState() == SubscriptionState.SUBSCRIBED) {

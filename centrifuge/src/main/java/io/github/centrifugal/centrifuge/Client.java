@@ -8,6 +8,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentSkipListMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
@@ -49,8 +50,11 @@ public class Client {
     private com.google.protobuf.ByteString data;
     private final EventListener listener;
     private final Map<Integer, CallFuture<Protocol.Reply>> futures = new ConcurrentHashMap<>();
-    private final Map<Integer, Protocol.Command> connectCommands = new ConcurrentHashMap<>();
-    private final Map<Integer, Protocol.Command> connectAsyncCommands = new ConcurrentHashMap<>();
+    /**
+     * Commands that wait for the connection, sent in the order the app made the calls:
+     * that of their IDs.
+     */
+    private final Map<Integer, Protocol.Command> connectCommands = new ConcurrentSkipListMap<>();
 
     private volatile ClientState state = ClientState.DISCONNECTED;
     private final Map<String, Subscription> subs = new ConcurrentHashMap<>();
@@ -1419,32 +1423,20 @@ public class Client {
 
         for (Map.Entry<Integer, Protocol.Command> entry : this.connectCommands.entrySet()) {
             Protocol.Command cmd = entry.getValue();
+            CallFuture<Protocol.Reply> f = this.futures.get(cmd.getId());
             boolean sent = this.ws.send(ByteString.of(this.serializeCommand(cmd)));
+            if (f == null) {
+                continue;
+            }
             if (!sent) {
-                CallFuture<Protocol.Reply> f = this.futures.get(cmd.getId());
-                if (f != null) {
-                    f.completeExceptionally(new IOException());
-                }
+                f.completeExceptionally(new IOException());
+            } else if (cmd.hasSend()) {
+                // The server doesn't answer a send.
+                f.complete(null);
             }
         }
 
         this.connectCommands.clear();
-
-        for (Map.Entry<Integer, Protocol.Command> entry : this.connectAsyncCommands.entrySet()) {
-            Protocol.Command cmd = entry.getValue();
-            CallFuture<Protocol.Reply> f = this.futures.get(cmd.getId());
-            boolean sent = this.ws.send(ByteString.of(this.serializeCommand(cmd)));
-            if (!sent) {
-                if (f != null) {
-                    f.completeExceptionally(new IOException());
-                }
-            } else {
-                if (f != null) {
-                    f.complete(null);
-                }
-            }
-        }
-        this.connectAsyncCommands.clear();
 
         if (this.pingTask != null) {
             // One no-ping timer per connection: never leave an earlier one armed.
@@ -1824,7 +1816,7 @@ public class Client {
         });
 
         if (this.getState() != ClientState.CONNECTED) {
-            this.connectAsyncCommands.put(cmd.getId(), cmd);
+            this.connectCommands.put(cmd.getId(), cmd);
         } else {
             boolean sent = this.ws.send(ByteString.of(this.serializeCommand(cmd)));
             if (!sent) {
@@ -1853,12 +1845,7 @@ public class Client {
 
     private void cleanCommandFuture(Protocol.Command cmd) {
         this.futures.remove(cmd.getId());
-        if (this.connectCommands.get(cmd.getId()) != null) {
-            this.connectCommands.remove(cmd.getId());
-        }
-        if (Client.this.connectAsyncCommands.get(cmd.getId()) != null) {
-            Client.this.connectAsyncCommands.remove(cmd.getId());
-        }
+        this.connectCommands.remove(cmd.getId());
     }
 
     /**
