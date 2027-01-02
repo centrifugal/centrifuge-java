@@ -128,9 +128,9 @@ public class Client {
     }
     // Timers. A cancelled timer is removed from the queue at once: kept until its delay
     // passed (e.g. the no-ping timer, ping interval + max delay), it held the client.
-    private final ScheduledExecutorService scheduler = newScheduler();
+    private final java.util.concurrent.ScheduledThreadPoolExecutor scheduler = newScheduler();
 
-    private static ScheduledExecutorService newScheduler() {
+    private static java.util.concurrent.ScheduledThreadPoolExecutor newScheduler() {
         java.util.concurrent.ScheduledThreadPoolExecutor scheduler = new java.util.concurrent.ScheduledThreadPoolExecutor(1);
         scheduler.setRemoveOnCancelPolicy(true);
         return scheduler;
@@ -145,6 +145,8 @@ public class Client {
     private int badDataAttempts = 0;
     private long connectedAtNanos;
     private boolean refreshRequired = false;
+    /** Changes with every attempt to connect and every teardown: what an older attempt waited for is ignored. */
+    private int connectAttempt = 0;
 
     Options getOpts() {
         return opts;
@@ -166,6 +168,9 @@ public class Client {
     static final long LATE_TIMER_GRACE_MS = 1000;
     // How long a closed socket may wait for the peer's close frame before it's cancelled.
     static final long CLOSE_GRACE_MS = 1000;
+
+    /** Sockets that were sent a close frame, with the timer that cancels each. */
+    private final java.util.Map<WebSocket, ScheduledFuture<?>> closingTransports = new java.util.concurrent.ConcurrentHashMap<>();
     private static final int MESSAGE_SIZE_LIMIT_EXCEEDED_STATUS = 1009;
 
     static final int DISCONNECTED_DISCONNECT_CALLED = 0;
@@ -319,6 +324,11 @@ public class Client {
             if (Client.this.getState() == ClientState.CONNECTED || Client.this.getState() == ClientState.CONNECTING) {
                 return;
             }
+            if (Client.this.getState() == ClientState.CLOSED) {
+                // Called in the disconnected handler of close(): nothing would close the
+                // connection.
+                return;
+            }
             try {
                 new Request.Builder().url(Client.this.endpoint);
             } catch (IllegalArgumentException e) {
@@ -386,11 +396,17 @@ public class Client {
                 // (e.g. re-submits from call error handlers) get queued before
                 // we mark the executor shutdown.
                 WebSocket last = Client.this.ws;
-                Client.this.processDisconnect(DISCONNECTED_DISCONNECT_CALLED, "client closed", false);
+                try {
+                    Client.this.processDisconnect(DISCONNECTED_DISCONNECT_CALLED, "client closed", false);
+                } catch (Throwable t) {
+                    // An onDisconnected handler threw: reported, and closed all the same.
+                    Client.this.reportUncaught(t);
+                }
                 Client.this.setState(ClientState.CLOSED);
                 if (last != null) {
                     // The teardown sent a close frame; don't wait for the peer.
                     last.cancel();
+                    Client.this.closingTransports.remove(last);
                 }
                 // Release dispatcher threads + pooled connections on transports
                 // we built from scratch. When the user supplied a base client,
@@ -400,7 +416,10 @@ public class Client {
                     Client.this.httpClient.dispatcher().executorService().shutdown();
                     Client.this.httpClient.connectionPool().evictAll();
                 }
-                Client.this.scheduler.shutdownNow();
+                // A socket closed just before, by disconnect() or a reconnect, may still be
+                // writing: its timer, of a second at most, is the only one that still runs.
+                Client.this.scheduler.getQueue().retainAll(Client.this.closingTransports.values());
+                Client.this.scheduler.shutdown();
                 // Initiate executor shutdown as the final step. New submits
                 // will be rejected, but already-queued cleanup tasks still run.
                 Client.this.executor.shutdown();
@@ -511,6 +530,7 @@ public class Client {
             this.setState(ClientState.DISCONNECTED);
         }
 
+        this.connectAttempt++;
         // Drop the transport before any event: a handler may connect again. Its
         // callbacks are ignored from now on, and the reconnect below doesn't wait for
         // its close callback, which OkHttp delivers only once the peer answers the
@@ -611,7 +631,10 @@ public class Client {
             // keep the socket for 60s next to the next connection. A healthy peer answers
             // within the grace period, and cancel() of a closed socket does nothing.
             try {
-                this.scheduler.schedule(transport::cancel, CLOSE_GRACE_MS, TimeUnit.MILLISECONDS);
+                this.closingTransports.put(transport, this.scheduler.schedule(() -> {
+                    this.closingTransports.remove(transport);
+                    transport.cancel();
+                }, CLOSE_GRACE_MS, TimeUnit.MILLISECONDS));
             } catch (RejectedExecutionException e) {
                 transport.cancel();
             }
@@ -629,7 +652,57 @@ public class Client {
         this.listener.onError(this, new ErrorEvent(error));
     }
 
+    /**
+     * Starts an attempt to connect. A token it needs comes first, then the connection (as
+     * centrifuge-js): the server closes a connection that sends no connect command in time.
+     */
     private void _connect() {
+        final int attempt = ++this.connectAttempt;
+        if (!this.refreshRequired && (!"".equals(this.token) || this.opts.getTokenGetter() == null)) {
+            this.openTransport();
+            return;
+        }
+        if (this.opts.getTokenGetter() == null) {
+            try {
+                this.listener.onError(Client.this, new ErrorEvent(new ConfigurationError(new Exception("tokenGetter function should be provided in Client options to handle token refresh, see Options.setTokenGetter"))));
+            } catch (Throwable e) {
+                this.handleDispatchError(e);
+                return;
+            }
+            this.failUnauthorized();
+            return;
+        }
+        Client.fetchConnectionToken(this.opts.getTokenGetter(), new ConnectionTokenEvent(), (err, token) -> this.submitAnswer(() -> {
+            // The attempt ended (disconnect) since this token request was issued.
+            if (Client.this.connectAttempt != attempt || Client.this.getState() != ClientState.CONNECTING) {
+                return;
+            }
+            if (err != null) {
+                if (err instanceof UnauthorizedException) {
+                    Client.this.failUnauthorized();
+                    return;
+                }
+                try {
+                    Client.this.listener.onError(Client.this, new ErrorEvent(new TokenError(err)));
+                } catch (Throwable e) {
+                    // No connection is open whose end would go on with the attempt.
+                    Client.this.handleDispatchError(e);
+                    return;
+                }
+                Client.this.processDisconnect(CONNECTING_TRANSPORT_CLOSED, "transport closed", true);
+                return;
+            }
+            if (token == null) {
+                Client.this.processDisconnect(DISCONNECTED_BAD_PROTOCOL, "bad protocol (token)", false);
+                return;
+            }
+            Client.this.token = token;
+            Client.this.refreshRequired = false;
+            Client.this.openTransport();
+        }));
+    }
+
+    private void openTransport() {
         Headers.Builder headers = new Headers.Builder();
         if (this.opts.getHeaders() != null) {
             for (Map.Entry<String, String> entry : this.opts.getHeaders().entrySet()) {
@@ -729,8 +802,11 @@ public class Client {
                             // onError event instead of dying silently inside the
                             // executor — see issue #20.
                             e.printStackTrace();
-                            Client.this.listener.onError(Client.this, new ErrorEvent(new UnclassifiedError(e)));
-                            Client.this.processDisconnect(DISCONNECTED_BAD_PROTOCOL, "bad protocol (open)", false);
+                            try {
+                                Client.this.listener.onError(Client.this, new ErrorEvent(new UnclassifiedError(e)));
+                            } finally {
+                                Client.this.processDisconnect(DISCONNECTED_BAD_PROTOCOL, "bad protocol (open)", false);
+                            }
                         }
                     });
                 } catch (RejectedExecutionException ignored) {
@@ -954,56 +1030,31 @@ public class Client {
         }
     }
 
+    /** Submits what the app answered (a token, a state), dropping it once the client is closed. */
+    void submitAnswer(Runnable task) {
+        this.submitOrDrop(() -> {
+            // close() may have been called, but not done yet, when the answer came.
+            if (this.getState() != ClientState.CLOSED) {
+                task.run();
+            }
+        });
+    }
+
     private void handleConnectionOpen() {
         if (this.getState() != ClientState.CONNECTING) {
             return;
         }
-        if (this.refreshRequired || (this.token.equals("") && this.opts.getTokenGetter() != null)) {
-            ConnectionTokenEvent connectionTokenEvent = new ConnectionTokenEvent();
-            if (this.opts.getTokenGetter() == null) {
-                this.listener.onError(Client.this, new ErrorEvent(new ConfigurationError(new Exception("tokenGetter function should be provided in Client options to handle token refresh, see Options.setTokenGetter"))));
-                this.processDisconnect(DISCONNECTED_UNAUTHORIZED, "unauthorized", false);
-                return;
-            }
-            final WebSocket connectionWs = this.ws;
-            Client.fetchConnectionToken(this.opts.getTokenGetter(), connectionTokenEvent, (err, token) -> this.executor.submit(() -> {
-                // If the connection has been replaced (reconnect, disconnect)
-                // since this token request was issued, the callback is stale.
-                if (Client.this.ws != connectionWs) {
-                    return;
-                }
-                if (Client.this.getState() != ClientState.CONNECTING) {
-                    return;
-                }
-                if (err != null) {
-                    if (err instanceof UnauthorizedException) {
-                        Client.this.failUnauthorized();
-                        return;
-                    }
-                    Client.this.listener.onError(Client.this, new ErrorEvent(new TokenError(err)));
-                    Client.this.processDisconnect(CONNECTING_TRANSPORT_CLOSED, "transport closed", true);
-                    return;
-                }
-                if (token == null) {
-                    Client.this.processDisconnect(DISCONNECTED_BAD_PROTOCOL, "bad protocol (token)", false);
-                    return;
-                }
-                Client.this.token = token;
-                Client.this.refreshRequired = false;
-                this.sendConnect();
-            }));
-        } else {
-            this.sendConnect();
-        }
+        this.sendConnect();
     }
 
     private void handleConnectionError(Throwable t) {
         this.listener.onError(this, new ErrorEvent(t));
     }
 
-    private void startReconnecting() {
+    private void startReconnecting(int attempt) {
         Client.this.executor.submit(() -> {
-            if (Client.this.getState() != ClientState.CONNECTING) {
+            // A disconnect() and connect() of the app may have run before this task.
+            if (Client.this.connectAttempt != attempt || Client.this.getState() != ClientState.CONNECTING) {
                 return;
             }
             Client.this._connect();
@@ -1017,8 +1068,9 @@ public class Client {
         if (this.reconnectTask != null) {
             this.reconnectTask.cancel(false);
         }
+        final int attempt = this.connectAttempt;
         this.reconnectTask = this.scheduler.schedule(
-                Client.this::startReconnecting,
+                () -> Client.this.startReconnecting(attempt),
                 Client.this.backoff.duration(this.reconnectAttempts, this.opts.getMinReconnectDelay(), this.opts.getMaxReconnectDelay()),
                 TimeUnit.MILLISECONDS
         );
@@ -1411,7 +1463,7 @@ public class Client {
         }
         this.executor.submit(() -> {
             final WebSocket refreshWs = Client.this.ws;
-            Client.fetchConnectionToken(Client.this.opts.getTokenGetter(), new ConnectionTokenEvent(), (err, token) -> Client.this.executor.submit(() -> {
+            Client.fetchConnectionToken(Client.this.opts.getTokenGetter(), new ConnectionTokenEvent(), (err, token) -> Client.this.submitAnswer(() -> {
             // If the connection has been replaced since this refresh was
             // issued, the callback (and any token it carries) is stale.
             if (Client.this.ws != refreshWs) {
@@ -1524,8 +1576,12 @@ public class Client {
                 if (Client.this.ws != connectWs || Client.this.getState() != ClientState.CONNECTING) {
                     return;
                 }
-                Client.this.handleConnectionError(e);
-                Client.this.processDisconnect(CONNECTING_TRANSPORT_CLOSED, "transport closed", true);
+                try {
+                    Client.this.handleConnectionError(e);
+                } finally {
+                    // Also when the error handler throws: no timer is left to retry.
+                    Client.this.processDisconnect(CONNECTING_TRANSPORT_CLOSED, "transport closed", true);
+                }
             });
         });
 

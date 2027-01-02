@@ -92,6 +92,69 @@ public class TransportTeardownTest {
     }
 
     /**
+     * disconnect() and close() right after it, on a link that went dead: close() doesn't
+     * leave the socket of disconnect() open until OkHttp gives up on it (60s).
+     */
+    @Test
+    public void testCloseAfterDisconnectReleasesTheSocket() throws Exception {
+        server = new FakeCentrifugoServer();
+        server.start();
+        java.net.URI upstream = java.net.URI.create(server.url());
+        CountingRelay relay = new CountingRelay(upstream.getHost(), upstream.getPort());
+        try {
+            CountDownLatch connected = new CountDownLatch(1);
+            client = new Client("ws://127.0.0.1:" + relay.port() + "/connection/websocket", new Options(), new EventListener() {
+                @Override
+                public void onConnected(Client c, ConnectedEvent e) {
+                    connected.countDown();
+                }
+            });
+            client.connect();
+            assertTrue("connected", connected.await(5, TimeUnit.SECONDS));
+            relay.blackholeExisting();
+            client.disconnect();
+            assertTrue("terminated", client.close(3000));
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (relay.open() > 0 && System.nanoTime() < deadline) {
+                Thread.sleep(20);
+            }
+            assertEquals("sockets left open by the client", 0, relay.open());
+        } finally {
+            relay.close();
+        }
+    }
+
+    /** close() right after disconnect() doesn't drop what was sent before. */
+    @Test
+    public void testCloseAfterDisconnectKeepsWhatWasSent() throws Exception {
+        server = new FakeCentrifugoServer();
+        server.start();
+        CountDownLatch connected = new CountDownLatch(1);
+        client = new Client(server.url(), new Options(), new EventListener() {
+            @Override
+            public void onConnected(Client c, ConnectedEvent e) {
+                connected.countDown();
+            }
+        });
+        client.connect();
+        assertTrue("connected", connected.await(5, TimeUnit.SECONDS));
+        // Large enough to be still on its way when close() runs.
+        client.send(new byte[1024 * 1024], e -> { });
+        client.disconnect();
+        assertTrue("terminated", client.close(3000));
+        long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(3);
+        boolean received = false;
+        while (!received && System.nanoTime() < deadline) {
+            for (Protocol.Command cmd : server.received()) {
+                received |= cmd.hasSend();
+            }
+            Thread.sleep(20);
+        }
+        assertTrue("the message was received", received);
+        assertTrue("timers stop", client.getScheduler().awaitTermination(3, TimeUnit.SECONDS));
+    }
+
+    /**
      * After "no ping" on a link that went dead (nothing gets through any more, so the close
      * frame never reaches the peer), the client doesn't keep the dead connection's socket open
      * next to the new one: OkHttp would keep it for up to 60s waiting for the peer's close frame.
